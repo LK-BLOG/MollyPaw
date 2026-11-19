@@ -251,7 +251,17 @@ class RelayBridge:
         """在工作线程里跑一轮 agent，边跑边推事件。"""
         from agent.cancel import CancelledError
 
+        # 记一下有没有真的推过正文。
+        #
+        # 为什么必须记：流式路径下 on_delta 会把正文**逐片**推给手机，
+        # 而这一轮结束时 result["response"] 里又是**完整的一份**。
+        # 两个都推出去，手机上就是同一段话出现两遍（实测：整句重复）。
+        # 所以 done=True 那一下只带"结束标记"，正文已经在流里推过了。
+        streamed = {"any": False}
+
         def on_delta(piece, kind):
+            if kind == "content" and piece:
+                streamed["any"] = True
             self.broadcast("chat.delta", {
                 "conversation_id": conversation_id,
                 "message_id": message_id,
@@ -274,10 +284,13 @@ class RelayBridge:
                 return agent.chat(text, on_delta=on_delta, cancel=token, on_round=on_round)
 
             result = self.service.with_agent(_work)
+            # 已经流式推过正文 -> 这次不再重复推全文。
+            # 没流过（比如 provider 不支持流式）-> 这里必须推，否则手机一个字都收不到。
+            final_text = "" if streamed["any"] else str(result.get("response") or "")
             self.broadcast("chat.delta", {
                 "conversation_id": self.service.current_conversation_id(),
                 "message_id": message_id,
-                "text": result.get("response", ""),
+                "text": final_text,
                 "done": True,
                 "cancelled": False,
                 "usage": result.get("usage", {}),

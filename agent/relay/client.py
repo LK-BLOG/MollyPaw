@@ -168,6 +168,15 @@ class RelayLink:
 
         with prefer_ipv4():
             ws = self._open_ws(full, timeout)
+        # create_connection() 的 timeout 会留在底层 socket 上。中继在连接正常时
+        # 也可能长时间没有下行帧；如果 recv 还用握手时的短超时，_recv_loop 会把
+        # "安静"误判成掉线，表现就是每隔几秒 connected → reconnecting 循环。
+        # 放宽到能容忍至少一次心跳丢失，真正的死连接仍会被 recv 超时兜住。
+        recv_timeout = C.HEARTBEAT_TIMEOUT + C.HEARTBEAT_SECONDS
+        try:
+            ws.settimeout(recv_timeout)
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"relay settimeout failed: {exc}")
         with self._ws_lock:
             self.ws = ws
         self.connected_at = time.time()

@@ -149,17 +149,24 @@ def test_stream_omits_max_tokens_when_zero():
 
     import requests as _requests
 
-    original = _requests.post
+    # 注意：流式路径现在走 **Session.post**（不是模块级 requests.post）——
+    # 模块级函数在拿到 response 之前没有句柄，没法被取消打断，
+    # TLS 握手阶段点停止是拦不住的。所以桩要跟着改。
+    original_session = _requests.Session
 
-    def fake_post(url, **kwargs):
-        captured["json"] = kwargs.get("json")
-        return FakeStreamResp()
+    class FakeSession:
+        def post(self, url, **kwargs):
+            captured["json"] = kwargs.get("json")
+            return FakeStreamResp()
 
-    _requests.post = fake_post
+        def close(self):
+            pass
+
+    _requests.Session = FakeSession
     try:
         provider.stream_chat([{"role": "user", "content": "hi"}])
     finally:
-        _requests.post = original
+        _requests.Session = original_session
 
     assert "max_tokens" not in captured["json"], (
         f"流式请求不该带 max_tokens，实际 payload 键：{sorted(captured['json'])}"
@@ -183,17 +190,21 @@ def test_stream_sends_max_tokens_when_set():
 
     import requests as _requests
 
-    original = _requests.post
+    original_session = _requests.Session
 
-    def fake_post(url, **kwargs):
-        captured["json"] = kwargs.get("json")
-        return FakeStreamResp()
+    class FakeSession:
+        def post(self, url, **kwargs):
+            captured["json"] = kwargs.get("json")
+            return FakeStreamResp()
 
-    _requests.post = fake_post
+        def close(self):
+            pass
+
+    _requests.Session = FakeSession
     try:
         provider.stream_chat([{"role": "user", "content": "hi"}])
     finally:
-        _requests.post = original
+        _requests.Session = original_session
 
     assert captured["json"]["max_tokens"] == 3072
 

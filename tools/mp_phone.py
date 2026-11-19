@@ -399,7 +399,13 @@ class PhoneClient:
         return True, res
 
     def chat(self, text, stream=True, timeout=120, on_delta=None):
-        """发消息并收流式回复。返回 (ok, 汇总文本)。"""
+        """发消息并收流式回复。返回 (ok, 汇总文本)。
+
+        收尾规则要和 Android 端一致（Repository.handleEvent）：
+            最终文本 = done 那帧的 text（非空时优先），否则用流式累积的内容。
+        早期这里无条件返回累积结果，而后端在 done 时还会再推一遍全文 ——
+        结果同一句话出现两遍。现在后端不重复推了，这里也改成同样的规则。
+        """
         ok, res = self.call("chat.send", {"text": text})
         if not ok:
             return False, res
@@ -411,21 +417,24 @@ class PhoneClient:
                 pending = list(self.inbox)
             for name, payload in pending:
                 if name == "chat.delta":
+                    done = bool(payload.get("done"))
                     if payload.get("text"):
-                        collected.append(payload["text"])
-                        if stream:
-                            print(payload["text"], end="", flush=True)
+                        if not done:
+                            collected.append(payload["text"])
+                            if stream:
+                                print(payload["text"], end="", flush=True)
                         if on_delta:
                             on_delta(payload)
-                    if payload.get("done"):
+                    if done:
                         with self._lock:
                             try:
                                 self.inbox.remove((name, payload))
                             except ValueError:
                                 pass
+                        final = payload.get("text") or "".join(collected)
                         if stream:
                             print()
-                        return True, "".join(collected)
+                        return True, final
                 if name == "chat.tool_call":
                     if stream:
                         print(f"\n  [工具] {payload.get('name')} {payload.get('args')}")

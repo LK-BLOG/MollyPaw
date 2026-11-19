@@ -370,16 +370,38 @@ class OpenAIProvider(BaseProvider):
         pending_calls = {}
 
         response = None
+        session = None
         try:
-            response = requests.post(
-                self._url("/chat/completions"),
-                headers=self._headers(),
-                json=payload,
-                stream=True,
-                # 读间隔 30 秒：模型不吐字时不该占着线程五分钟。
-                # 真正的"秒停"靠下面的 reset_cancel 回调关连接，不靠超时。
-                timeout=(30, 30),
-            )
+            # **必须用 Session，不能用模块级 requests.post**。
+            #
+            # 模块级 requests.post 在拿到 response 对象之前是**没有句柄**的：
+            # DNS 解析、TCP 连接、TLS 握手、发请求、等首字节，这整段都拦不住。
+            # 慢网络下 TLS 握手能卡满 connect timeout（30 秒），
+            # 期间用户点了停止 —— 取消信号发出去了，却没有任何东西能接收它，
+            # 表现就是「点了停止没反应，界面一直转圈」。
+            #
+            # Session 有 close()，close 掉就能把底层 socket 拆了，
+            # 阻塞在连接/握手/读上的线程立刻抛异常。
+            session = requests.Session()
+            cancel.on_cancel(session.close)
+            cancel.raise_if_cancelled()
+            try:
+                response = session.post(
+                    self._url("/chat/completions"),
+                    headers=self._headers(),
+                    json=payload,
+                    stream=True,
+                    # 读间隔 30 秒：模型不吐字时不该占着线程五分钟。
+                    # 真正的"秒停"靠下面的 on_cancel 关连接，不靠超时。
+                    timeout=(30, 30),
+                )
+            except CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if cancel.cancelled:
+                    raise CancelledError(
+                        "cancelled while connecting to the model") from exc
+                raise
             response.raise_for_status()
             # 请求还没开始读就被取消（用户点得很快）：别读完整个流才发现
             cancel.raise_if_cancelled()
@@ -473,6 +495,17 @@ class OpenAIProvider(BaseProvider):
                     response.close()
                 except Exception:
                     pass
+            if session is not None:
+                # 摘掉取消回调再关 session：否则 cancel() 之后
+                # session.close() 会被反复调用（无害，但没意义）。
+                try:
+                    cancel.remove_cancel_callback(session.close)
+                except Exception:
+                    pass
+                try:
+                    session.close()
+                except Exception:
+                    pass
 
         # 流结束，此时参数才拼完整 —— 可以安全交给上层了
         result = {
@@ -532,14 +565,28 @@ class OpenAIProvider(BaseProvider):
         calls = {}          # item_id -> {id, name, arguments}
 
         response = None
+        session = None
         try:
-            response = requests.post(
-                self._url("/responses"),
-                headers=self._headers(),
-                json=payload,
-                stream=True,
-                timeout=(30, 30),
-            )
+            # 同 chat/completions 的流式路径：必须用 Session，
+            # 否则 TLS 握手阶段点停止是拦不住的（详见那边注释）。
+            session = requests.Session()
+            cancel.on_cancel(session.close)
+            cancel.raise_if_cancelled()
+            try:
+                response = session.post(
+                    self._url("/responses"),
+                    headers=self._headers(),
+                    json=payload,
+                    stream=True,
+                    timeout=(30, 30),
+                )
+            except CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if cancel.cancelled:
+                    raise CancelledError(
+                        "cancelled while connecting to the model") from exc
+                raise
             response.raise_for_status()
             cancel.raise_if_cancelled()
             cancel.on_cancel(response.close)
@@ -623,6 +670,15 @@ class OpenAIProvider(BaseProvider):
             if response is not None:
                 try:
                     response.close()
+                except Exception:
+                    pass
+            if session is not None:
+                try:
+                    cancel.remove_cancel_callback(session.close)
+                except Exception:
+                    pass
+                try:
+                    session.close()
                 except Exception:
                     pass
 

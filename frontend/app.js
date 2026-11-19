@@ -56,6 +56,7 @@
       stopping: "Stopping...",
       stopped: "Stopped.",
       stop_failed: "Could not stop: ",
+      stop_timeout: "Stop was sent, but the round is still winding down. Send a new message or press stop again.",
       busy_hint: "Another round is still running. Stop it first.",
       live: "Live",
       polling: "Polling",
@@ -282,6 +283,7 @@
       stop: "停止",
       stop_failed: "停不下来：",
       stopped: "已停止。",
+      stop_timeout: "停止请求已发出，但这一轮还在收尾。可以继续发消息，或者再点一次停止。",
       stopping: "正在停...",
       new_chat: "\u65B0\u5EFA\u5BF9\u8BDD",
       no_conversations: "\u8FD8\u6CA1\u6709\u5BF9\u8BDD\u8BB0\u5F55",
@@ -1083,6 +1085,19 @@
   }
 
   // 停止按钮：真的中断，不是摆设
+  //
+  // **为什么要有兜底计时器**：
+  // 停止请求是 fire-and-forget，真正的"停下来了"信号是后端推回来的
+  // _onChatResult 事件（走 /api/events 轮询）。
+  // 但如果那一轮卡在某个不可中断的地方（老版本的 TLS 握手、provider 的
+  // 非流式请求），事件永远不会来 —— 界面就永远卡在"正在停"，
+  // 用户只能退出重进（这正是反馈里说的）。
+  //
+  // 所以：点停止之后最多等 STOP_ACK_TIMEOUT 毫秒；事件没来就自己把 UI 恢复，
+  // 并提示"可能还在收尾"。后端那一轮继续跑着，用户可以再点一次停止。
+  var STOP_ACK_TIMEOUT = 8000;
+  var stopFallbackTimer = null;
+
   function stopChat() {
     var btn = document.getElementById("stop-btn");
     if (btn) {
@@ -1090,6 +1105,20 @@
       btn.disabled = true;
       btn.classList.add("stopping");
     }
+    if (stopFallbackTimer) {
+      clearTimeout(stopFallbackTimer);
+      stopFallbackTimer = null;
+    }
+    stopFallbackTimer = setTimeout(function () {
+      stopFallbackTimer = null;
+      // 还没收到 _onChatResult —— 自己把界面拉回可用状态。
+      if (!isLoading) return;
+      setLoading(false);
+      appendMessage("error", t("stop_timeout"));
+      userInput.focus();
+      refreshBgNotice();
+    }, STOP_ACK_TIMEOUT);
+
     postAPI("/api/stop", { by: "local" }).then(function (res) {
       if (!res.ok) {
         // 停不下来就告诉用户，别假装停了
@@ -1098,6 +1127,13 @@
     }).catch(function () {});
   }
   window.stopChat = stopChat;
+
+  function clearStopFallback() {
+    if (stopFallbackTimer) {
+      clearTimeout(stopFallbackTimer);
+      stopFallbackTimer = null;
+    }
+  }
 
   // ---- 后台进程提示 ----
   // 点停止不等于杀掉命令：命令被转进后台继续跑（agent/process_manager.py）。
@@ -1214,6 +1250,8 @@
 
     window._onChatResult = function (result) {
       hideTyping();
+      // 后端确认了：这一轮结束了。撤掉兜底计时器（不然它会多弹一条错误）。
+      clearStopFallback();
       if (result.cancelled) {
         // 被停止：保留已经流出来的内容，别再插一个气泡
         if (gotAnyDelta) {
@@ -1440,6 +1478,12 @@
     });
   }
 
+  function closeSettings() {
+    var sm = $("settings-modal");
+    if (sm) sm.style.display = "none";
+    stopRelayStatusPolling();
+  }
+
   function openSettings() {
     var sm = $("settings-modal");
     if (!sm) return;
@@ -1647,10 +1691,7 @@
 
   var settingsClose = $("settings-close");
   if (settingsClose) {
-    settingsClose.addEventListener("click", function () {
-      var sm = $("settings-modal");
-      if (sm) sm.style.display = "none";
-    });
+    settingsClose.addEventListener("click", closeSettings);
   }
 
   var cfgSave = $("cfg-save");
@@ -1670,10 +1711,7 @@
 
   var cfgCancel = $("cfg-cancel");
   if (cfgCancel) {
-    cfgCancel.addEventListener("click", function () {
-      var sm = $("settings-modal");
-      if (sm) sm.style.display = "none";
-    });
+    cfgCancel.addEventListener("click", closeSettings);
   }
 
   // ---- 远程互联面板 ----
@@ -1787,6 +1825,8 @@
                      || state === "starting" || state === "disconnected")) {
       state = "stopped";
     }
+    // connected 是后端对 WS 存活状态的权威判断，状态文字不能和它打架。
+    if (running && st.connected) state = "connected";
 
     if (stateEl) {
       stateEl.textContent = relayStateLabel(state);
@@ -1817,9 +1857,38 @@
     updatePskHint(problems || []);
   }
 
+  var relayStatusTimer = null;
+
+  function stopRelayStatusPolling() {
+    if (relayStatusTimer) {
+      clearInterval(relayStatusTimer);
+      relayStatusTimer = null;
+    }
+  }
+
+  function refreshRelayStatus() {
+    return getAPI("/api/relay/status").then(function (st) {
+      if (st && st.ok !== false) renderRelayStatus(st);
+    }).catch(function () {});
+  }
+
+  function startRelayStatusPolling() {
+    stopRelayStatusPolling();
+    relayStatusTimer = setInterval(function () {
+      var sm = $("settings-modal");
+      // 设置关掉后自动停，别在后台一直打本机接口。
+      if (!sm || sm.style.display !== "flex") {
+        stopRelayStatusPolling();
+        return;
+      }
+      refreshRelayStatus();
+    }, 1000);
+  }
+
   function loadRelay() {
     getAPI("/api/relay/available").then(function (av) {
       if (!av.available) {
+        stopRelayStatusPolling();
         var box = document.querySelector('[data-settings-panel="relay"]');
         if (box) {
           box.innerHTML = '<p class="relay-intro">远程互联需要额外依赖，请先运行：'
@@ -1827,10 +1896,8 @@
         }
         return;
       }
-      getAPI("/api/relay/status").then(function (st) {
-        if (st && st.ok === false) return;
-        renderRelayStatus(st);
-      });
+      refreshRelayStatus();
+      startRelayStatusPolling();
       getAPI("/api/relay/settings").then(function (s) {
         if (!s || s.ok === false) return;
         var url = s.url || OFFICIAL_RELAY_URL;
@@ -2212,7 +2279,7 @@
   var settingsModal = $("settings-modal");
   if (settingsModal) {
     settingsModal.addEventListener("click", function (e) {
-      if (e.target === settingsModal) settingsModal.style.display = "none";
+      if (e.target === settingsModal) closeSettings();
     });
   }
 

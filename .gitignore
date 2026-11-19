@@ -21,6 +21,9 @@ desktop.ini
 *.bak
 AGENTS.md
 
+# 打包过程的临时产物（别提交进去）
+.build-logs/
+
 data/
 .mimocode/
 
