@@ -217,20 +217,22 @@ class ExecTool:
                     break
                 _time.sleep(0.05)
         finally:
-            if reason is None:
+            if reason is None and not (cancel is not None and cancel.cancelled):
                 # 正常跑完：关管道、等读线程收尾
                 for stream in (proc.stdout, proc.stderr):
                     try:
                         stream.close()
                     except Exception:
                         pass
-                t_out.join(timeout=1)
-                t_err.join(timeout=1)
+                t_out.join(timeout=0.1)
+                t_err.join(timeout=0.1)
                 self._unregister(proc)
             else:
                 # 转后台：**不能关管道也不能 kill**，读线程继续持有它
                 self._unregister(proc)
                 self._handoff(proc, cmd, shell, stdout_chunks, stderr_chunks)
+                if reason is None:
+                    reason = "cancelled"
 
         if reason == "cancelled":
             from agent.cancel import CancelledError
