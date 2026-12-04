@@ -120,8 +120,6 @@ class MollyPawAPI:
         self.sleep_cycle = None
         # Approval system
         self._pending_approvals = {}  # request_id -> {"event": threading.Event, "approved": bool}
-        self._events = []
-        self._events_lock = threading.Lock()
         self._approval_mode = "prompt_dangerous"
 
         # 业务服务（单飞锁 / 取消 / 审批的唯一真源）
@@ -717,11 +715,18 @@ class MollyPawAPI:
             def do_GET(self):
                 try:
                     if self.path == "/state":
-                        self._send_json({"state": api_ref.current_pet_state()})
+                        state = api_ref.current_pet_state()
+                        controller = getattr(getattr(api_ref, "service", None), "controller", None)
+                        waiting = bool(controller and controller.list_approvals())
+                        self._send_json({"state": state, "animation_state": "waiting" if waiting else state})
                     elif self.path == "/api/providers":
                         self._send_json({"ok": True, "providers": public_providers()})
                     elif self.path == "/api/events":
                         self._send_json(api_ref.get_events())
+                    elif self.path == "/api/release-intro":
+                        from agent.release_intro import status
+                        self._send_json({**status(), "pet_animated": os.path.isfile(
+                            os.path.join(_base_dir(), "assets", "pet", "molly-v2", "spritesheet.png"))})
                     elif self.path == "/api/balance":
                         def _balance():
                             try:
@@ -805,6 +810,8 @@ class MollyPawAPI:
                         fpath = os.path.join(frontend_dir, self.path.lstrip("/"))
                         ctype = "text/css" if self.path.endswith(".css") else "application/javascript"
                         self._serve_file(fpath, ctype)
+                    elif self.path == "/feature.png":
+                        self._serve_file(os.path.join(_base_dir(), "frontend", "feature.png"), "image/png")
                     else:
                         fname = self.path.lstrip("/")
                         fpath = os.path.join(pet_dir, fname)
@@ -959,6 +966,9 @@ class MollyPawAPI:
                     elif self.path == "/api/approve_tool":
                         result = api_ref.approve_tool(json.loads(body))
                         self._send_json(json.loads(result))
+                    elif self.path == "/api/release-intro/seen":
+                        from agent.release_intro import dismiss
+                        self._send_json(dismiss(_load_json_payload(body).get("version")))
                     # -- 自动更新（POST）
                     elif self.path == "/api/update/download":
                         self._send_json(json.loads(api_ref.update_download(body or "{}")))
@@ -1105,6 +1115,18 @@ class MollyPawAPI:
 
     # -- Pet state ---------------------------------------------------------
 
+    @property
+    def pet_state(self):
+        service = getattr(self, "service", None)
+        return service.pet_state if service is not None else getattr(self, "_pet_state", "idle")
+
+    @pet_state.setter
+    def pet_state(self, state):
+        self._pet_state = state
+        service = getattr(self, "service", None)
+        if service is not None:
+            service.pet_state = state
+
     def current_pet_state(self):
         """宠物现在是什么状态。
 
@@ -1152,8 +1174,8 @@ class MollyPawAPI:
     # -- Config & utils ----------------------------------------------------
 
     def _queue_event(self, name, payload):
-        with self._events_lock:
-            self._events.append({"name": name, "payload": payload})
+        # HTTP replies and AgentCore callbacks must share one ordered queue.
+        self.service._queue_event(name, payload)
 
     def _push_result(self, callback, result):
         """推一个事件结果。
@@ -1168,10 +1190,7 @@ class MollyPawAPI:
         self._queue_event(callback, payload)
 
     def get_events(self):
-        with self._events_lock:
-            events = self._events
-            self._events = []
-        return {"ok": True, "events": events}
+        return self.service.get_events()
 
     def _refresh_balance(self):
         def _work():
@@ -1306,204 +1325,11 @@ _tray_icon = None
 
 
 class PetWindow:
-    """Desktop pet tkinter window - polls pet state from HTTP server."""
+    """Load the same pet renderer in source and packaged builds."""
 
-    PET_SERVER = "http://127.0.0.1:18765"
-    WIN_W, WIN_H = 300, 340
-    IMG_SIZE = 220
-
-    def __init__(self):
-        import tkinter as tk
-        from PIL import Image, ImageTk
-        import urllib.request
-        self._tk = tk
-        self._ImageTk = ImageTk
-        self._urlopen = urllib.request.urlopen
-
-        self.root = tk.Tk()
-        self.root.title("MollyPaw Pet")
-        self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
-        if sys.platform == "win32":
-            self.root.attributes("-transparentcolor", "#FF00FF")
-        self.root.configure(bg="#FF00FF")
-
-        sx = self.root.winfo_screenwidth()
-        sy = self.root.winfo_screenheight()
-        self.root.geometry(
-            f"{self.WIN_W}x{self.WIN_H}+{sx - self.WIN_W - 30}+{sy - self.WIN_H - 60}"
-        )
-
-        self.canvas = tk.Canvas(
-            self.root, width=self.WIN_W, height=self.WIN_H,
-            bg="#FF00FF", highlightthickness=0,
-        )
-        self.canvas.pack()
-
-        self.images = {}
-        self.current_state = None
-        self.anim_jobs = []
-        self.zzz_items = []
-        self.tear_items = []
-
-        self._load_images()
-
-        self._drag_x = 0
-        self._drag_y = 0
-        self.canvas.bind("<Button-1>", self._on_press)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-
-        self.canvas.bind("<Button-3>", self._on_right_click)
-        self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="Close", command=self.root.destroy)
-
-        self._poll()
-        self.root.mainloop()
-
-    def _load_images(self):
-        import collections
-        from PIL import Image
-        loaded = True
-        for state in ("idle", "work", "cry", "sleep"):
-            url = f"{self.PET_SERVER}/pet_{state}.png"
-            try:
-                data = self._urlopen(url, timeout=5).read()
-                img = Image.open(io.BytesIO(data)).convert("RGBA")
-                img = img.resize((self.IMG_SIZE, self.IMG_SIZE), Image.NEAREST)
-                sentinel = (255, 0, 255, 255)
-                bg = img.getpixel((0, 0))[:3]
-                pixels = img.load()
-                w, h = img.size
-                visited = set()
-                queue = collections.deque()
-                for start in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]:
-                    queue.append(start)
-                while queue:
-                    px, py = queue.popleft()
-                    if (px, py) in visited:
-                        continue
-                    if px < 0 or px >= w or py < 0 or py >= h:
-                        continue
-                    r, g, b = pixels[px, py][:3]
-                    if abs(r - bg[0]) < 15 and abs(g - bg[1]) < 15 and abs(b - bg[2]) < 15:
-                        visited.add((px, py))
-                        for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                            queue.append((px + dx, py + dy))
-                for px, py in visited:
-                    pixels[px, py] = sentinel
-                self.images[state] = self._ImageTk.PhotoImage(img)
-            except Exception as e:
-                print(f"[Pet] Load failed {state}: {e}")
-                loaded = False
-        if not loaded:
-            self.root.after(2000, self._load_images)
-
-    def _set_state(self, state):
-        if state == self.current_state:
-            return
-        if state not in self.images:
-            return
-        self.current_state = state
-        self._cancel_anims()
-        self.canvas.delete("all")
-        self.canvas.create_image(
-            self.WIN_W // 2, self.WIN_H // 2 + 15,
-            image=self.images[state], anchor="center",
-        )
-        if state == "sleep":
-            self._show_bubble("zzZ...")
-            self._start_zzz()
-        elif state == "cry":
-            self._show_bubble("API连不上了...呜呜")
-            self._start_tears()
-        elif state == "work":
-            self._show_bubble("认真翻书中~")
-
-    def _cancel_anims(self):
-        for jid in self.anim_jobs:
-            try:
-                self.root.after_cancel(jid)
-            except Exception:
-                pass
-        self.anim_jobs.clear()
-        self.zzz_items.clear()
-        self.tear_items.clear()
-
-    def _show_bubble(self, text):
-        x, y = self.WIN_W // 2, 18
-        w = max(len(text) * 10 + 24, 80)
-        self.canvas.create_rectangle(
-            x - w // 2, y - 14, x + w // 2, y + 14,
-            fill="#FFFFFF", outline="#D2B48C", width=2, tags="overlay",
-        )
-        self.canvas.create_text(
-            x, y, text=text, font=("Microsoft YaHei", 9),
-            fill="#6B4226", tags="overlay",
-        )
-
-    def _start_zzz(self):
-        self._tick_zzz(0)
-
-    def _tick_zzz(self, idx):
-        if self.current_state != "sleep":
-            return
-        for item in self.zzz_items:
-            self.canvas.delete(item)
-        self.zzz_items.clear()
-        chars = [("z", 12), ("z", 16), ("Z", 20)]
-        for i, (ch, sz) in enumerate(chars):
-            off = ((idx + i) % 4) * 4
-            item = self.canvas.create_text(
-                160 + i * 16, 40 - off,
-                text=ch, font=("Courier", sz, "bold"), fill="#7BA4C8",
-            )
-            self.zzz_items.append(item)
-        jid = self.root.after(500, self._tick_zzz, idx + 1)
-        self.anim_jobs.append(jid)
-
-    def _start_tears(self):
-        self._tick_tears()
-
-    def _tick_tears(self):
-        if self.current_state != "cry":
-            return
-        for item in self.tear_items:
-            self.canvas.delete(item)
-        self.tear_items.clear()
-        for x_off in [75, 145]:
-            y = random.randint(80, 115)
-            item = self.canvas.create_oval(
-                x_off - 3, y, x_off + 3, y + 8,
-                fill="#5BADE5", outline="",
-            )
-            self.tear_items.append(item)
-        jid = self.root.after(400, self._tick_tears)
-        self.anim_jobs.append(jid)
-
-    def _poll(self):
-        try:
-            data = self._urlopen(f"{self.PET_SERVER}/state", timeout=2).read()
-            result = json.loads(data)
-            self._set_state(result.get("state", "idle"))
-        except Exception:
-            pass
-        self.root.after(1000, self._poll)
-
-    def _on_press(self, event):
-        self._drag_x = event.x_root
-        self._drag_y = event.y_root
-
-    def _on_drag(self, event):
-        dx = event.x_root - self._drag_x
-        dy = event.y_root - self._drag_y
-        self._drag_x = event.x_root
-        self._drag_y = event.y_root
-        x = self.root.winfo_x() + dx
-        y = self.root.winfo_y() + dy
-        self.root.geometry(f"+{x}+{y}")
-
-    def _on_right_click(self, event):
-        self.menu.post(event.x_root, event.y_root)
+    def __new__(cls):
+        from pet import PetWindow as Renderer
+        return Renderer()
 
 
 def start_pet():

@@ -163,10 +163,9 @@ class MollyPawService:
         # 现在由 service 兜底自建一个；RelayManager 会复用这一个实例，
         # 从而保证本地 UI 和手机共用同一把单飞锁（不会出现"手机停了电脑还在跑"）。
         self.controller = controller if controller is not None else self._make_controller()
-        # 降级控制器要把审批请求交给本地事件队列，
+        # 两种控制器都要把审批请求交给本地事件队列，
         # 否则前端永远等不到弹窗（本地聊天会卡在审批上）。
-        if isinstance(self.controller, _FallbackController):
-            self.controller._emit_local = self._emit
+        self.controller._emit_local = self._emit
 
     def _make_controller(self):
         """自建一个 RelayController。

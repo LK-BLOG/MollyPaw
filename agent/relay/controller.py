@@ -53,6 +53,7 @@ class RelayController:
         self._token = None
         self._pending = {}
         self._broadcast = broadcast
+        self._emit_local = None
         self.logger = logger
 
     def _log(self, msg):
@@ -130,6 +131,12 @@ class RelayController:
         pending = PendingApproval(request_id, name, args, danger, conversation_id)
         with self._lock:
             self._pending[request_id] = pending
+
+        if self._emit_local:
+            self._emit_local("_onApprovalRequest", {
+                "request_id": request_id, "name": name,
+                "args": args, "danger_level": danger,
+            })
 
         if self._broadcast:
             self._broadcast("approval.request", pending.to_public())

@@ -81,6 +81,51 @@ def test_state_endpoint(api):
     assert data["state"] in ("idle", "work", "cry", "sleep")
 
 
+def test_pet_animation_reports_pending_approval_without_changing_app_state(api, monkeypatch):
+    base, instance = api
+    controller = instance.service.controller
+    monkeypatch.setattr(controller, "list_approvals", lambda: [{"request_id": "pending"}])
+    _, data = get(base, "/state")
+    assert data["animation_state"] == "waiting"
+    assert data["state"] == instance.current_pet_state()
+    monkeypatch.setattr(controller, "list_approvals", lambda: [])
+    _, data = get(base, "/state")
+    assert data["animation_state"] == data["state"]
+
+
+def test_chat_api_error_reaches_pet_failure_animation(api, monkeypatch):
+    from types import SimpleNamespace
+    base, instance = api
+    entered, fail = threading.Event(), threading.Event()
+
+    def broken_chat(*args, **kwargs):
+        entered.set()
+        assert fail.wait(5)
+        raise RuntimeError("test provider unavailable")
+
+    agent = SimpleNamespace(config={}, provider=SimpleNamespace(), conversation_id="test", chat=broken_chat)
+    monkeypatch.setattr(instance, "_ensure_agent", lambda: agent)
+    monkeypatch.setattr(instance, "_refresh_balance", lambda: None)
+    monkeypatch.setattr(instance, "_start_sleep_timer", lambda: None)
+    instance.get_events()
+    try:
+        _, data = post(base, "/api/chat", {"message": "trigger API error"})
+        assert data["pending"]
+        assert entered.wait(5)
+        _, state = get(base, "/state")
+        assert state["state"] == state["animation_state"] == "work"
+        fail.set()
+        assert wait_until(lambda: not instance.service.controller.busy)
+        _, state = get(base, "/state")
+        assert state["state"] == state["animation_state"] == "cry"
+        assert instance.service.pet_state == "cry"
+        events = instance.get_events()["events"]
+        assert any(e["name"] == "_onChatResult" and not e["payload"]["ok"] for e in events)
+    finally:
+        fail.set()
+        instance.pet_state = "idle"
+
+
 def test_index_served(api):
     base, _ = api
     req = urllib.request.Request(base + "/")
@@ -114,6 +159,74 @@ def test_frontend_has_stop_wiring(api):
     assert "/api/stop" in js
     assert "stop-btn" in js
     assert "_onChatDelta" in js, "流式事件没接"
+
+
+def test_tool_events_share_http_queue_in_order(api):
+    base, instance = api
+    instance.get_events()
+    remote_events = []
+    sink = lambda name, payload: remote_events.append(name)
+    instance.service.add_event_sink(sink)
+    try:
+        instance._queue_event("_onChatDelta", {"text": "checking"})
+        instance.service._tool_call_callback({"request_id": "tool-ui", "name": "read_file"})
+        instance.service._tool_result_callback({"request_id": "tool-ui", "result": "ok", "success": True})
+        instance._queue_event("_onChatResult", {"ok": True, "response": "done"})
+        _, data = get(base, "/api/events")
+        assert [e["name"] for e in data["events"]] == [
+            "_onChatDelta", "_onToolCall", "_onToolResult", "_onChatResult",
+        ]
+        assert remote_events == ["_onToolCall", "_onToolResult"]
+        assert get(base, "/api/events")[1]["events"] == []
+    finally:
+        instance.service.remove_event_sink(sink)
+
+
+def test_local_approval_reaches_http_without_relay(api):
+    base, instance = api
+    instance.get_events()
+    controller = instance.service.controller
+    assert controller.acquire("local") is not None
+    outcome = {}
+
+    def request():
+        outcome["approved"] = instance.service._approval_request_callback({
+            "request_id": "tool-ui", "name": "write_file", "args": {"path": "x"},
+            "danger_level": "moderate",
+        })
+
+    thread = threading.Thread(target=request, daemon=True)
+    thread.start()
+    received = []
+
+    def poll():
+        received.extend(get(base, "/api/events")[1]["events"])
+        return any(e["name"] == "_onApprovalRequest" for e in received)
+
+    try:
+        assert wait_until(poll, timeout=3), "审批弹窗收不到通知"
+        payload = next(e["payload"] for e in received if e["name"] == "_onApprovalRequest")
+        assert payload["name"] == "write_file"
+        assert payload["danger_level"] == "moderate"
+        _, result = post(base, "/api/approve_tool", {
+            "request_id": payload["request_id"], "approved": True,
+        })
+        assert result["ok"] is True
+        thread.join(timeout=3)
+        assert outcome == {"approved": True}
+    finally:
+        controller.cancel_all_approvals()
+        controller.release()
+        thread.join(timeout=3)
+
+
+def test_release_intro_http_persists_acknowledgment(api):
+    base, _ = api
+    _, intro = get(base, "/api/release-intro")
+    assert intro["ok"] and intro["show"]
+    _, result = post(base, "/api/release-intro/seen", {"version": intro["version"]})
+    assert result["ok"]
+    assert get(base, "/api/release-intro")[1]["show"] is False
 
 
 # --------------------------------------------------------------------------

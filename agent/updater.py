@@ -16,6 +16,7 @@
    直接告诉用户走 git pull，别假装能更新。
 """
 import json
+import ntpath
 import os
 import subprocess
 import sys
@@ -140,7 +141,10 @@ def download_dir():
 
 def download(asset_url, filename, on_progress=None):
     """流式下载到临时目录，返回本地路径。"""
-    dest = os.path.join(download_dir(), filename or "MollyPaw.exe")
+    filename = filename or "MollyPaw.exe"
+    if filename != ntpath.basename(filename) or not filename.lower().endswith(".exe"):
+        raise ValueError("更新文件名必须是 exe 文件名，不能包含目录")
+    dest = os.path.join(download_dir(), filename)
     part = dest + ".part"
     req = urllib.request.Request(asset_url, headers={"User-Agent": UA})
     with _lock:
@@ -168,6 +172,11 @@ def download(asset_url, filename, on_progress=None):
                             on_progress(pct, done, total)
                         except Exception:
                             pass
+        if total and done != total:
+            raise ValueError("更新包下载不完整，请重试")
+        with open(part, "rb") as stream:
+            if stream.read(2) != b"MZ":
+                raise ValueError("下载内容不是 Windows 程序，请重试")
         os.replace(part, dest)
         with _lock:
             _state["downloading"] = False
@@ -197,26 +206,28 @@ def _swap_bat(target_exe, new_exe, pid):
     lines = [
         "@echo off",
         "chcp 65001 >nul",
-        "rem 等旧进程退出（最多 30 秒）",
+        "rem 等旧进程退出（最多 150 秒）；未退出时不能覆盖",
         "set /a tries=0",
         ":wait",
         "tasklist /FI \"PID eq %d\" 2>nul | find \"%d\" >nul" % (pid, pid),
         "if errorlevel 1 goto swap",
         "set /a tries+=1",
-        "if %tries% GEQ 150 goto swap",
+        "if %tries% GEQ 150 exit /b 1",
         "timeout /t 1 /nobreak >nul 2>nul || ping -n 2 127.0.0.1 >nul",
         "goto wait",
         ":swap",
         "move /y \"%s\" \"%s.old\" >nul 2>nul" % (target_exe, target_exe),
+        "if errorlevel 1 goto launch",
         "copy /y \"%s\" \"%s\" >nul 2>nul" % (new_exe, target_exe),
         "if errorlevel 1 (",
         "  move /y \"%s.old\" \"%s\" >nul 2>nul" % (target_exe, target_exe),
         "  echo update failed > \"%s.failed\"" % target_exe,
         ") else (",
         "  del /q \"%s.old\" >nul 2>nul" % target_exe,
-        "  start \"\" \"%s\"" % target_exe,
         ")",
-        "del /q \"%%~f0\" >nul 2>nul",
+        ":launch",
+        "start \"\" \"%s\"" % target_exe,
+        "del /q \"%~f0\" >nul 2>nul",
         "",
     ]
     with open(bat, "w", encoding="utf-8", newline="\r\n") as f:

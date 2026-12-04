@@ -1,15 +1,60 @@
-"""MollyPaw Desktop Pet - Standalone tkinter window with animations."""
-import tkinter as tk
-from PIL import Image, ImageTk
-import urllib.request
+"""MollyPaw desktop pet window with v2 atlas support and legacy fallback."""
 import io
 import json
-import time
+import math
+import os
 import random
+import time
+import tkinter as tk
+import urllib.request
+from collections import deque
+import sys
+
+from PIL import Image, ImageTk
 
 PET_SERVER = "http://127.0.0.1:18765"
 WIN_W, WIN_H = 220, 250
 IMG_SIZE = 150
+CELL_W, CELL_H = 192, 208
+ATLAS_PATH = os.path.join(os.path.dirname(__file__), "assets", "pet", "molly-v2", "spritesheet.png")
+V2_ROWS = {"idle": (0, 6), "running-right": (1, 8), "running-left": (2, 8), "waving": (3, 4), "jumping": (4, 5), "failed": (5, 8), "waiting": (6, 6), "running": (7, 6), "review": (8, 6)}
+LEGACY_STATES = ("idle", "work", "cry", "sleep")
+
+
+def split_v2_atlas(atlas):
+    """Return the sprite rows from a correctly sized v2 RGBA atlas."""
+    atlas = atlas.convert("RGBA")
+    if atlas.size != (CELL_W * 8, CELL_H * 11):
+        raise ValueError(f"expected v2 atlas {(CELL_W * 8, CELL_H * 11)}, got {atlas.size}")
+    return {
+        state: [atlas.crop((i * CELL_W, row * CELL_H, (i + 1) * CELL_W, (row + 1) * CELL_H)) for i in range(count)]
+        for state, (row, count) in V2_ROWS.items()
+    }
+
+
+def _legacy_make_background_transparent(image):
+    """Remove a connected flat background only from fully opaque legacy files."""
+    has_alpha = "A" in image.getbands() or "transparency" in image.info
+    if has_alpha:
+        return image.convert("RGBA")
+    image = image.convert("RGBA")
+    pixels = image.load()
+    w, h = image.size
+    bg = pixels[0, 0][:3]
+    queue = deque([(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)])
+    visited = set()
+    while queue:
+        x, y = queue.popleft()
+        if (x, y) in visited or not (0 <= x < w and 0 <= y < h):
+            continue
+        rgb = pixels[x, y][:3]
+        if max(abs(rgb[i] - bg[i]) for i in range(3)) > 14:
+            continue
+        visited.add((x, y))
+        queue.extend(((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)))
+    for x, y in visited:
+        pixels[x, y] = (255, 0, 255, 255)
+    return image
 
 
 class PetWindow:
@@ -18,210 +63,198 @@ class PetWindow:
         self.root.title("MollyPaw Pet")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-transparentcolor", "#FF00FF")
+        if sys.platform == "win32":
+            self.root.attributes("-transparentcolor", "#FF00FF")
         self.root.configure(bg="#FF00FF")
-
-        sx = self.root.winfo_screenwidth()
-        sy = self.root.winfo_screenheight()
-        self.root.geometry(
-            f"{WIN_W}x{WIN_H}+{sx - WIN_W - 30}+{sy - WIN_H - 60}"
-        )
-
-        self.canvas = tk.Canvas(
-            self.root, width=WIN_W, height=WIN_H,
-            bg="#FF00FF", highlightthickness=0,
-        )
+        sx, sy = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        self.root.geometry(f"{WIN_W}x{WIN_H}+{sx - WIN_W - 30}+{sy - WIN_H - 60}")
+        self.canvas = tk.Canvas(self.root, width=WIN_W, height=WIN_H, bg="#FF00FF", highlightthickness=0)
         self.canvas.pack()
-
         self.images = {}
+        self.atlas_mode = False
         self.current_state = None
-        self.anim_jobs = []
-        self.zzz_items = []
-        self.tear_items = []
-
+        self.current_frame = 0
+        self.backend_state = "idle"
+        self.action_state = None
+        self.action_until = 0.0
+        self._animation_job = None
+        self._poll_job = None
+        self._look_frame = None
+        self._closed = False
+        self._drag_x = self._drag_y = 0
         self._load_images()
-
-        # Drag
-        self._drag_x = 0
-        self._drag_y = 0
         self.canvas.bind("<Button-1>", self._on_press)
+        self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Motion>", self._on_mouse_move)
+        self.canvas.bind("<Leave>", lambda _event: setattr(self, "_look_frame", None))
         self.canvas.bind("<B1-Motion>", self._on_drag)
-
-        # Right-click to close
         self.canvas.bind("<Button-3>", self._on_right_click)
         self.menu = tk.Menu(self.root, tearoff=0)
-        self.menu.add_command(label="Close", command=self.root.destroy)
-
-        # Poll state
+        self.menu.add_command(label="Close", command=self._close_window)
         self._poll()
         self.root.mainloop()
 
-    # -- Image loading -------------------------------------------------------
+    def _photo(self, frame):
+        frame = frame.convert("RGBA")
+        frame.thumbnail((IMG_SIZE, IMG_SIZE), Image.Resampling.NEAREST)
+        # Windows transparentcolor keys do not handle partial alpha reliably.
+        # Composite only atlas pixels against the key so edge antialiasing is clean.
+        if sys.platform == "win32" and self.atlas_mode:
+            bg = Image.new("RGBA", frame.size, (255, 0, 255, 255))
+            frame = Image.alpha_composite(bg, frame)
+        return ImageTk.PhotoImage(frame)
 
     def _load_images(self):
-        loaded = True
-        for state in ("idle", "work", "cry", "sleep"):
-            url = f"{PET_SERVER}/pet_{state}.png"
+        """Prefer the transparent v2 atlas; use old server PNGs if absent/unreadable."""
+        self.images.clear()
+        if os.path.isfile(ATLAS_PATH):
             try:
-                data = urllib.request.urlopen(url, timeout=5).read()
-                img = Image.open(io.BytesIO(data)).convert("RGBA")
-                img = img.resize((IMG_SIZE, IMG_SIZE), Image.NEAREST)
-                # Replace background with sentinel color
-                sentinel = (255, 0, 255, 255)  # magenta
-                bg = img.getpixel((0, 0))[:3]
-                pixels = img.load()
-                w, h = img.size
-                # Phase 1: flood-fill from corners to find connected background
-                import collections
-                visited = set()
-                queue = collections.deque()
-                for start in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]:
-                    queue.append(start)
-                while queue:
-                    px, py = queue.popleft()
-                    if (px, py) in visited:
-                        continue
-                    if px < 0 or px >= w or py < 0 or py >= h:
-                        continue
-                    r, g, b = pixels[px, py][:3]
-                    if abs(r - bg[0]) < 15 and abs(g - bg[1]) < 15 and abs(b - bg[2]) < 15:
-                        visited.add((px, py))
-                        for dx, dy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                            queue.append((px + dx, py + dy))
-                for px, py in visited:
-                    pixels[px, py] = sentinel
-                self.images[state] = ImageTk.PhotoImage(img)
-            except Exception as e:
-                print(f"[Pet] Load failed {state}: {e}")
-                loaded = False
-        if not loaded:
+                atlas = Image.open(ATLAS_PATH).convert("RGBA")
+                self.atlas_mode = True
+                for state, frames in split_v2_atlas(atlas).items():
+                    self.images[state] = [self._photo(frame) for frame in frames]
+                for row in (9, 10):
+                    self.images[f"look-{row}"] = [self._photo(atlas.crop((i * CELL_W, row * CELL_H, (i + 1) * CELL_W, (row + 1) * CELL_H))) for i in range(8)]
+                # This v2 sheet has no sleep row; use one closed-eye idle still.
+                self.images["sleep"] = [self.images["idle"][2]]
+            except Exception as exc:
+                print(f"[Pet] v2 atlas load failed: {exc}")
+
+        if not self.images:
+            self.atlas_mode = False
+            self._load_legacy_images()
+        if not self.images:
             self.root.after(2000, self._load_images)
 
-    # -- State management ----------------------------------------------------
+    def _load_legacy_images(self):
+        for state in LEGACY_STATES:
+            try:
+                data = urllib.request.urlopen(f"{PET_SERVER}/pet_{state}.png", timeout=3).read()
+                frame = _legacy_make_background_transparent(Image.open(io.BytesIO(data)))
+                self.images[state] = [self._photo(frame)]
+            except Exception as exc:
+                print(f"[Pet] Load failed {state}: {exc}")
+
+    def _normalize_state(self, state):
+        if self.atlas_mode:
+            state = {"work": "running", "cry": "failed"}.get(state, state)
+            if state == "sleep" and state not in self.images:
+                return "idle"
+        return state if state in self.images else ("idle" if "idle" in self.images else None)
 
     def _set_state(self, state):
-        if state == self.current_state:
-            return
-        if state not in self.images:
-            return
+        # Polling updates the desired state only; one render loop owns all frames.
+        self.backend_state = state
+        if self._animation_job is None:
+            self._animation_job = self.root.after(0, self._render_tick)
 
-        self.current_state = state
-        self._cancel_anims()
-
+    def _render_tick(self):
+        self._animation_job = None
+        state = self.action_state if time.monotonic() < self.action_until and self.action_state else self._normalize_state(self.backend_state)
+        if not state:
+            return
+        state = self._normalize_state(state)
+        if not state:
+            return
+        if state != self.current_state:
+            self.current_state = state
+            self.current_frame = 0
+        frames = self.images[state]
         self.canvas.delete("all")
-        self.canvas.create_image(
-            WIN_W // 2, WIN_H // 2 + 15,
-            image=self.images[state], anchor="center",
-        )
-
-        if state == "sleep":
-            self._show_bubble("zzZ...")
-            self._start_zzz()
-        elif state == "cry":
-            self._show_bubble("API连不上了...呜呜")
-            self._start_tears()
-        elif state == "work":
-            self._show_bubble("认真翻书中~")
-
-    def _cancel_anims(self):
-        for jid in self.anim_jobs:
-            try:
-                self.root.after_cancel(jid)
-            except Exception:
-                pass
-        self.anim_jobs.clear()
-        self.zzz_items.clear()
-        self.tear_items.clear()
-
-    # -- Bubble text ---------------------------------------------------------
+        frame = frames[self.current_frame % len(frames)]
+        if self._look_frame is not None and state == "idle":
+            frame = self._look_frame
+        self.canvas.create_image(WIN_W // 2, WIN_H // 2 + 15, image=frame, anchor="center")
+        if state in ("sleep", "failed", "cry", "work"):
+            labels = {"sleep": "zzZ...", "failed": "API连不上了...呜呜", "cry": "API连不上了...呜呜", "work": "认真翻书中~"}
+            self._show_bubble(labels[state])
+        self.current_frame = (self.current_frame + 1) % len(frames)
+        delay = (900, 180, 110, 120, 600, 250)[self.current_frame - 1] if state == "idle" else (160 if len(frames) > 1 else 500)
+        self._animation_job = self.root.after(delay, self._render_tick)
+        if state in ("sleep", "cry"):
+            self._draw_legacy_effect(state)
 
     def _show_bubble(self, text):
         x, y = WIN_W // 2, 18
         w = max(len(text) * 10 + 24, 80)
-        self.canvas.create_rectangle(
-            x - w // 2, y - 14, x + w // 2, y + 14,
-            fill="#FFFFFF", outline="#D2B48C", width=2, tags="overlay",
-        )
-        self.canvas.create_text(
-            x, y, text=text, font=("Microsoft YaHei", 9),
-            fill="#6B4226", tags="overlay",
-        )
+        self.canvas.create_rectangle(x-w//2, y-14, x+w//2, y+14, fill="#FFFFFF", outline="#D2B48C", width=2)
+        self.canvas.create_text(x, y, text=text, font=("Microsoft YaHei", 9), fill="#6B4226")
 
-    # -- ZZZ animation (sleep) -----------------------------------------------
-
-    def _start_zzz(self):
-        self._tick_zzz(0)
-
-    def _tick_zzz(self, idx):
-        if self.current_state != "sleep":
-            return
-        for item in self.zzz_items:
-            self.canvas.delete(item)
-        self.zzz_items.clear()
-
-        chars = [("z", 12), ("z", 16), ("Z", 20)]
-        for i, (ch, sz) in enumerate(chars):
-            off = ((idx + i) % 4) * 4
-            item = self.canvas.create_text(
-                160 + i * 16, 40 - off,
-                text=ch, font=("Courier", sz, "bold"), fill="#7BA4C8",
-            )
-            self.zzz_items.append(item)
-
-        jid = self.root.after(500, self._tick_zzz, idx + 1)
-        self.anim_jobs.append(jid)
-
-    # -- Tears animation (cry) -----------------------------------------------
-
-    def _start_tears(self):
-        self._tick_tears()
-
-    def _tick_tears(self):
-        if self.current_state != "cry":
-            return
-        for item in self.tear_items:
-            self.canvas.delete(item)
-        self.tear_items.clear()
-
-        for x_off in [75, 145]:
-            y = random.randint(80, 115)
-            item = self.canvas.create_oval(
-                x_off - 3, y, x_off + 3, y + 8,
-                fill="#5BADE5", outline="",
-            )
-            self.tear_items.append(item)
-
-        jid = self.root.after(400, self._tick_tears)
-        self.anim_jobs.append(jid)
-
-    # -- Polling -------------------------------------------------------------
+    def _draw_legacy_effect(self, state):
+        """Keep legacy sleep/cry feedback without creating a second timer loop."""
+        tick = int(time.monotonic() * 2)
+        if state == "sleep":
+            for i, (char, size) in enumerate((("z", 12), ("z", 16), ("Z", 20))):
+                offset = ((tick + i) % 4) * 4
+                self.canvas.create_text(160 + i * 16, 40 - offset, text=char,
+                                        font=("Courier", size, "bold"), fill="#7BA4C8")
+        elif state == "cry":
+            random.seed(tick)
+            for x in (75, 145):
+                y = random.randint(80, 115)
+                self.canvas.create_oval(x - 3, y, x + 3, y + 8, fill="#5BADE5", outline="")
 
     def _poll(self):
         try:
             data = urllib.request.urlopen(f"{PET_SERVER}/state", timeout=2).read()
-            result = json.loads(data)
-            self._set_state(result.get("state", "idle"))
+            data = json.loads(data)
+            state = data.get("animation_state", data.get("state", "idle"))
+            if self.backend_state == "work" and state == "idle" and "review" in self.images:
+                self.action_state = "review"
+                self.action_until = time.monotonic() + 0.96
+            self.backend_state = state
         except Exception:
             pass
-        self.root.after(1000, self._poll)
-
-    # -- Drag ----------------------------------------------------------------
+        if self._animation_job is None:
+            self._animation_job = self.root.after(0, self._render_tick)
+        if not self._closed:
+            self._poll_job = self.root.after(1000, self._poll)
 
     def _on_press(self, event):
-        self._drag_x = event.x_root
-        self._drag_y = event.y_root
+        self._drag_x, self._drag_y = event.x_root, event.y_root
+        if "waving" in self.images:
+            self.action_until = time.monotonic() + 1.2
+            self.action_state = "waving"
 
     def _on_drag(self, event):
-        dx = event.x_root - self._drag_x
-        dy = event.y_root - self._drag_y
-        self._drag_x = event.x_root
-        self._drag_y = event.y_root
-        x = self.root.winfo_x() + dx
-        y = self.root.winfo_y() + dy
-        self.root.geometry(f"+{x}+{y}")
+        dx, dy = event.x_root - self._drag_x, event.y_root - self._drag_y
+        self._drag_x, self._drag_y = event.x_root, event.y_root
+        direction = "running-right" if dx >= 0 else "running-left"
+        if direction in self.images:
+            self.action_until = time.monotonic() + 0.3
+            self.action_state = direction
+        self.root.geometry(f"+{self.root.winfo_x()+dx}+{self.root.winfo_y()+dy}")
+
+    def _on_double_click(self, _event):
+        if "jumping" in self.images:
+            self.action_until = time.monotonic() + 1.0
+            self.action_state = "jumping"
+
+    def _on_mouse_move(self, event):
+        if not self.atlas_mode:
+            return
+        dx, dy = event.x - WIN_W // 2, event.y - (WIN_H // 2 + 15)
+        if abs(dx) + abs(dy) < 8:
+            self._look_frame = None
+        else:
+            # clockwise from up; rows 9 and 10 each contain eight 22.5 degree steps.
+            angle = int(round((math.degrees(math.atan2(dx, -dy)) % 360) / 22.5)) % 16
+            row, index = (9, angle) if angle < 8 else (10, angle - 8)
+            self._look_frame = self.images[f"look-{row}"][index]
 
     def _on_right_click(self, event):
         self.menu.post(event.x_root, event.y_root)
+
+    def _close_window(self):
+        self._closed = True
+        for job in (self._animation_job, self._poll_job):
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except Exception:
+                    pass
+        self._animation_job = self._poll_job = None
+        self.root.destroy()
 
 
 if __name__ == "__main__":

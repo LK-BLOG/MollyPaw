@@ -4,6 +4,8 @@
 """
 import os
 import sys
+import io
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -77,3 +79,36 @@ def test_swap_bat_contains_expected_commands(tmp_path, monkeypatch):
     assert "MollyPaw.exe.old" in text
     assert "start" in text
     assert bat.endswith("apply_update.bat")
+
+
+@pytest.mark.parametrize("body,total", [(b"MZpartial", 200), (b"<html>error</html>", 18), (b"", 0)])
+def test_failed_or_wrong_download_never_becomes_ready(tmp_path, monkeypatch, body, total):
+    response = io.BytesIO(body)
+    response.headers = {"Content-Length": str(total)}
+    monkeypatch.setattr(updater, "download_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **kw: response)
+    with pytest.raises(ValueError):
+        updater.download("https://example.invalid/MollyPaw.exe", "MollyPaw.exe")
+    assert updater.state()["ready"] is None
+    assert updater.state()["downloading"] is False
+    assert not (tmp_path / "MollyPaw.exe").exists()
+    assert not (tmp_path / "MollyPaw.exe.part").exists()
+
+
+def test_complete_download_reports_progress_and_is_ready(tmp_path, monkeypatch):
+    body = b"MZ" + b"test-download" * 50000
+    response = io.BytesIO(body)
+    response.headers = {"Content-Length": str(len(body))}
+    monkeypatch.setattr(updater, "download_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **kw: response)
+    progress = []
+    result = updater.download("https://example.invalid/MollyPaw.exe", "MollyPaw.exe", lambda pct, done, total: progress.append(done))
+    assert open(result, "rb").read() == body
+    assert progress[-1] == len(body)
+    assert updater.state()["ready"] == result
+
+
+@pytest.mark.parametrize("filename", ["../MollyPaw.exe", r"C:\MollyPaw.exe", r"..\MollyPaw.exe", "error.html"])
+def test_download_rejects_non_package_filenames(filename):
+    with pytest.raises(ValueError):
+        updater.download("https://example.invalid/package", filename)

@@ -165,16 +165,18 @@
     <div class="modal">
       <div class="modal-header">
         <h2 data-i18n="settings_title">Settings</h2>
-        <button id="settings-close" class="icon-btn">&times;</button>
+        <button id="settings-close" class="icon-btn" type="button" aria-label="Close settings">&times;</button>
       </div>
       <div class="modal-body">
         <div class="settings-tabs">
-          <button type="button" class="settings-tab active" data-settings-tab="model">模型</button>
-          <button type="button" class="settings-tab" data-settings-tab="permissions">权限</button>
-          <button type="button" class="settings-tab" data-settings-tab="relay" data-i18n="relay_title">远程互联</button>
-          <button type="button" class="settings-tab" data-settings-tab="sleep">睡眠</button>
+          <button type="button" class="settings-tab active" data-settings-tab="model" data-i18n="model_label">模型</button>
+          <button type="button" class="settings-tab" data-settings-tab="permissions" data-i18n="settings_permissions">权限</button>
+          <button type="button" class="settings-tab" data-settings-tab="relay" data-i18n="relay_paused" disabled aria-disabled="true">远程互联 · 暂停</button>
+          <button type="button" class="settings-tab" data-settings-tab="sleep" data-i18n="settings_sleep">睡眠</button>
+          <button type="button" class="settings-tab" data-settings-tab="about" data-i18n="settings_about">关于与更新</button>
         </div>
         <div class="settings-tab-panel active" data-settings-panel="model">
+        <p class="settings-intro" data-i18n="settings_model_intro">连接你常用的模型，其他交给 MollyPaw。</p>
         <div class="form-group">
           <label for="cfg-provider" data-i18n="provider_label">Provider</label>
           <select id="cfg-provider"></select>
@@ -206,8 +208,10 @@
           </div>
           <input type="text" id="cfg-manual-model" class="manual-model" style="display:none;" placeholder="model-id">
         </div>
+        <details class="settings-advanced">
+        <summary data-i18n="settings_advanced">高级参数</summary>
         <div class="form-group">
-          <label for="cfg-context-window">上下文窗口</label>
+          <label for="cfg-context-window" data-i18n="settings_context">上下文窗口</label>
           <div class="model-row context-row">
             <input type="number" id="cfg-context-window" min="0.01" step="any" placeholder="1">
             <select id="cfg-context-unit">
@@ -236,8 +240,10 @@
           <label for="cfg-temperature" data-i18n="temp_label">Temperature</label>
           <input type="number" id="cfg-temperature" min="0" max="2" step="0.1" placeholder="0.7">
         </div>
+        </details>
         </div>
         <div class="settings-tab-panel" data-settings-panel="permissions">
+        <p class="settings-intro" data-i18n="settings_permissions_intro">决定 MollyPaw 什么时候需要先问你。</p>
         <div class="form-group">
           <label for="cfg-approval-mode" data-i18n="approval_mode_label">Tool Approval Mode</label>
           <select id="cfg-approval-mode">
@@ -247,7 +253,7 @@
           </select>
         </div>
         </div>
-        <div class="settings-tab-panel" data-settings-panel="relay">
+        <div class="settings-tab-panel" data-settings-panel="relay" inert aria-disabled="true">
         <div class="relay-section">
           <p class="relay-intro" data-i18n="relay_desc">让手机通过加密通道连上这台电脑。</p>
 
@@ -399,11 +405,24 @@
           </div>
         </div>
         </div>
+        <div class="settings-tab-panel" data-settings-panel="about">
+          <div class="about-brand">MollyPaw</div>
+          <p class="about-version"><span data-i18n="about_version">当前版本</span> <strong id="about-version">—</strong></p>
+          <div class="about-update-card">
+            <h3 data-i18n="about_auto_update">内置自动更新</h3>
+            <p data-i18n="about_update_description">每次启动会自动检查新版。发现更新后先展示更新内容，由你确认下载；下载完成再点「重启并安装」。</p>
+            <button type="button" id="about-check-update" class="btn-secondary" data-i18n="about_check">检查更新</button>
+            <p id="about-update-status" class="about-update-status" role="status"></p>
+          </div>
+          <p class="settings-intro about-data" data-i18n="about_data">更新保留你的设置、对话和记忆。</p>
+        </div>
+      </div>
+      <div class="settings-footer">
+        <div id="cfg-status" class="cfg-status" role="status"></div>
         <div class="form-actions">
           <button id="cfg-save" class="btn-primary" data-i18n="save">Save</button>
           <button id="cfg-cancel" class="btn-secondary" data-i18n="cancel">Cancel</button>
         </div>
-        <div id="cfg-status" class="cfg-status"></div>
       </div>
     </div>
   </div>
@@ -437,6 +456,25 @@
         </label>
       </div>
     </div>
+  </div>
+
+  <div class="release-overlay" id="release-overlay" hidden>
+    <section class="release-modal" role="dialog" aria-modal="true" aria-labelledby="release-title" tabindex="-1">
+      <img class="release-art" src="feature.png" alt="" width="1536" height="1024">
+      <div class="release-content">
+        <div class="release-eyebrow">MOLLYPAW <span id="release-version"></span></div>
+        <h2 id="release-title" data-i18n="release_title">新面貌，更顺手。</h2>
+        <p class="release-lead" data-i18n="release_lead">熟悉的陪伴，少一点打扰。</p>
+        <ul class="release-features">
+          <li><strong data-i18n="release_settings">设置，重新整理</strong><span data-i18n="release_settings_desc">分类更清楚，高级参数按需展开。</span></li>
+          <li><strong data-i18n="release_tools">工具进度，看得见</strong><span data-i18n="release_tools_desc">调用、结果和审批通知都能及时显示。</span></li>
+          <li id="release-pet-feature" hidden><strong data-i18n="release_pet">Molly，动起来</strong><span data-i18n="release_pet_desc">用新的姿态回应工作、等待和互动。</span></li>
+          <li><strong data-i18n="release_updates">自动更新，已经内置</strong><span data-i18n="release_updates_desc">启动时自动检查，也可在设置的「关于与更新」中手动检查。</span></li>
+        </ul>
+        <p id="release-error" class="cfg-status err" role="status" hidden></p>
+        <button type="button" id="release-dismiss" class="btn-primary" data-i18n="release_start">开始使用</button>
+      </div>
+    </section>
   </div>
 
   <!-- 自动更新：弹窗确认（带更新内容） + 左下角下载进度 -->

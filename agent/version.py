@@ -3,7 +3,7 @@
 CI 发版时由 tools/apply_version.py 按 tag 覆盖；本地开发直接改这里。
 """
 
-APP_VERSION = "0.0.0.2.1"
+APP_VERSION = "0.0.0.2.2"
 
 # 自动更新从哪个仓库取 Release
 GITHUB_REPO = "LK-BLOG/MollyPaw"
