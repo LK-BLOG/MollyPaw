@@ -831,6 +831,8 @@
 
   function showToolCall(info) {
     hideWelcome();
+    // A tool starts a new timeline segment; subsequent deltas need a new bubble.
+    finishStreaming(streamingRaw);
     var div = renderToolCallCard({
       id: info.request_id,
       name: info.name,
@@ -1095,12 +1097,9 @@
 
   function beginStreaming() {
     hideTyping();
-    var div = document.createElement("div");
-    div.className = "message assistant streaming";
-    var content = document.createElement("div");
-    content.className = "message-content";
-    div.appendChild(content);
-    if (messagesEl) messagesEl.appendChild(div);
+    var div = appendMessage("assistant", "");
+    div.classList.add("streaming");
+    var content = div.querySelector(".msg-body");
     streamingEl = content;
     streamingRaw = "";
     scrollToBottom();
@@ -1317,13 +1316,13 @@
       clearStopFallback();
       if (result.cancelled) {
         // 被停止：保留已经流出来的内容，别再插一个气泡
-        if (gotAnyDelta) {
+        if (streamingEl) {
           finishStreaming(streamingRaw || t("stopped"));
-        } else {
+        } else if (!gotAnyDelta) {
           appendMessage("assistant", t("stopped"));
         }
       } else if (result.ok) {
-        if (gotAnyDelta) {
+        if (streamingEl) {
           finishStreaming(result.response);
         } else {
           appendMessage("assistant", result.response, result);
